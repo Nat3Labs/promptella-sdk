@@ -1,6 +1,13 @@
 import type { SDKConfig, SDKEventName, SDKEventHandler, SDKEvents } from './types';
 import { TimeoutError, createErrorFromResponse } from './errors';
 
+function redactHeaders(headers: Record<string, string>) {
+  return Object.fromEntries(Object.entries(headers).map(([name, value]) => [
+    name,
+    /authorization|cookie|api[-_]?key|token|secret/i.test(name) ? '[REDACTED]' : value,
+  ]));
+}
+
 /**
  * Internal HTTP client for Promptella API requests
  */
@@ -32,9 +39,13 @@ export class HttpClient {
     }
 
     try {
-      new URL(this.config.baseUrl);
+      const baseUrl = new URL(this.config.baseUrl);
+      if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password ||
+          baseUrl.search || baseUrl.hash) {
+        throw new Error('Base URL must use HTTPS');
+      }
     } catch {
-      throw new Error('Invalid base URL format');
+      throw new Error('Invalid base URL. Omit credentials, query and fragment. Must use https://');
     }
   }
 
@@ -103,12 +114,12 @@ export class HttpClient {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${this.config.apiKey}`,
       'X-Project-ID': this.config.projectId,
-      'User-Agent': '@nation3labs/promptella-sdk/1.0.0',
+      'User-Agent': '@nation3labs/promptella-sdk/1.0.7',
       ...this.config.headers,
     };
 
-    // Emit request event
-    this.emit('request', { url, method, headers });
+    // Never expose credentials through request instrumentation hooks.
+    this.emit('request', { url, method, headers: redactHeaders(headers) });
 
     if (this.config.debug) {
       console.log(`[Promptella SDK] ${method} ${url}`);
@@ -116,19 +127,31 @@ export class HttpClient {
 
     for (let attempt = 0; attempt <= retries; attempt++) {
       const requestStartTime = Date.now();
+      const requestAbortController = new AbortController();
+      const abortWithClient = () => requestAbortController.abort();
+      if (this.abortController.signal.aborted) {
+        requestAbortController.abort();
+      } else {
+        this.abortController.signal.addEventListener('abort', abortWithClient, { once: true });
+      }
+      let timeoutId: ReturnType<typeof setTimeout>;
       
       try {
-        // Create timeout promise
+        // Abort the underlying request when the timeout wins the race.
         const timeoutPromise = new Promise<never>((_, reject) => {
-          setTimeout(() => reject(new TimeoutError(timeout)), timeout);
+          timeoutId = setTimeout(() => {
+            reject(new TimeoutError(timeout));
+            requestAbortController.abort();
+          }, timeout);
         });
 
         // Create fetch promise
         const fetchPromise = fetch(url, {
           method,
+          redirect: 'manual',
           headers,
           body: body ? JSON.stringify(body) : undefined,
-          signal: this.abortController.signal,
+          signal: requestAbortController.signal,
         });
 
         // Race between fetch and timeout
@@ -136,7 +159,10 @@ export class HttpClient {
         const duration = Date.now() - requestStartTime;
 
         if (!response.ok) {
-          const error = await createErrorFromResponse(response, requestStartTime);
+          const error = await Promise.race([
+            createErrorFromResponse(response, requestStartTime),
+            timeoutPromise,
+          ]);
           
           // Emit error event
           this.emit('error', { error, duration });
@@ -187,7 +213,17 @@ export class HttpClient {
         }
 
         // Parse successful response
-        const data = await response.json();
+        const responseText = await Promise.race([response.text(), timeoutPromise]);
+        let data: any;
+        if (responseText.length === 0) {
+          data = {};
+        } else {
+          try {
+            data = JSON.parse(responseText);
+          } catch {
+            data = { raw: responseText };
+          }
+        }
         
         // Emit success event
         this.emit('response', { 
@@ -237,6 +273,9 @@ export class HttpClient {
         // Last attempt failed
         this.emit('error', { error, duration });
         throw error;
+      } finally {
+        clearTimeout(timeoutId!);
+        this.abortController.signal.removeEventListener('abort', abortWithClient);
       }
     }
 
@@ -262,6 +301,10 @@ export class HttpClient {
    * Get current configuration
    */
   getConfig(): Readonly<Required<SDKConfig>> {
-    return { ...this.config };
+    return {
+      ...this.config,
+      apiKey: '[REDACTED]',
+      headers: redactHeaders(this.config.headers),
+    };
   }
 }

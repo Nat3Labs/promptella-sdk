@@ -243,7 +243,7 @@ export class PromptellaSDK {
    * Get SDK version
    */
   static getVersion(): string {
-    return '1.0.0';
+    return '1.0.7';
   }
 
   /**

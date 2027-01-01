@@ -2,7 +2,7 @@
  * @nation3labs/promptella-sdk - Official TypeScript SDK for Promptella API
  * 
  * @author Promptella Team
- * @version 1.0.0
+ * @version 1.0.7
  * @license MIT
  * 
  * @example Basic Usage
@@ -74,7 +74,7 @@ export default PromptellaSDK;
 /**
  * SDK version information
  */
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.7';
 
 /**
  * Quick start factory functions
